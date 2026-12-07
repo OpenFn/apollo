@@ -375,6 +375,19 @@ def test_pauses_do_not_spend_the_subagent_budget() -> None:
     assert "truncated" not in result.meta
 
 
+def test_a_cut_off_answer_is_returned_and_reported_as_truncated() -> None:
+    planner = make_run_planner()
+    responses = [FakeResponse("max_tokens", [FakeTextBlock("Half an answer")])]
+
+    with patch("global_chat.planner.sentry_sdk.capture_message") as capture:
+        result = run_with(planner, responses)
+
+    assert result.response == "Half an answer"
+    assert result.meta["truncated"] is True
+    assert result.meta["stop_reason"] == "max_tokens"
+    capture.assert_called_once_with("Planner response truncated", level="warning")
+
+
 def test_a_completed_turn_is_not_flagged_as_truncated() -> None:
     planner = make_run_planner()
     responses = [FakeResponse("end_turn", [FakeTextBlock("Plain answer.")])]
@@ -656,6 +669,25 @@ def test_progress_notes_count_as_narration_and_hidden_reasoning_does_not() -> No
     ])
 
     assert make_planner()._extract_text(response) == "Checking the fetch step first. Then the mapping."
+
+
+def test_the_interrupted_note_is_reported_as_truncation_not_as_the_answer() -> None:
+    planner = make_planner()
+    planner.model = "test-model"
+    planner.max_tool_calls = 5
+    interrupted = FakeResponse("max_tokens", [
+        FakeThinking(""),
+        FakeThinking("This part of the response was interrupted before it finished.\n\n"),
+    ])
+
+    with (
+        patch.object(planner, "_call_api", return_value=interrupted),
+        patch.object(planner, "_build_system_prompt", return_value="sys"),
+        pytest.raises(ApolloError) as raised,
+    ):
+        planner.run(content="x", workflow_yaml=None, page=None, history=[], stream=False)
+
+    assert raised.value.type == "OUTPUT_TRUNCATED"
 
 
 def _raise_from_planner(error: Exception) -> ApolloError:

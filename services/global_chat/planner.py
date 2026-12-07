@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 from langfuse import observe
-from util import create_logger, ApolloError, sum_usage, mask_secrets, format_attachments, add_page_prefix, job_code_page, refusal_error
+from util import create_logger, ApolloError, sum_usage, mask_secrets, format_attachments, add_page_prefix, job_code_page, refusal_error, truncation_error, visible_text, visible_delta
 from streaming_util import (
     StreamManager,
     STATUS_REVIEWING_WORKFLOW,
@@ -28,7 +28,7 @@ from streaming_util import (
 )
 from global_chat.config_loader import ConfigLoader
 from global_chat.skill_registry import SKILLS, Skill
-from models import resolve_model
+from models import resolve_model, THINKING_UPDATES, THINKING_UPDATES_BETA
 from global_chat.tools.tool_definitions import TOOL_DEFINITIONS, build_web_tools
 from yaml_utils import stitch_job_code, redact_job_bodies, find_job_in_yaml, get_step_name_from_page, inspect_job_code, job_keys_in_yaml
 from tools.search_documentation.search_documentation import search_documentation_tool
@@ -53,11 +53,7 @@ _CONTEXT_MANAGEMENT = {
     },
 }
 
-# The model writes its notes between tool calls into thinking blocks, which
-# come back empty unless display is "updates". Those notes are the narration.
-_THINKING = {"type": "adaptive", "display": "updates"}
-
-_BETAS = ["context-management-2025-06-27", "thinking-display-updates-2026-08-18"]
+_BETAS = ["context-management-2025-06-27", THINKING_UPDATES_BETA]
 
 # API puts a breakpoint on the last block of each request,
 # so each tool-loop round reads the rounds before it from cache.
@@ -529,7 +525,7 @@ class PlannerAgent:
                 "usage": total_usage,
             })
             if stop_reason == "max_tokens":
-                raise ApolloError(502, f"Planner response truncated ({empty_reason})", type="OUTPUT_TRUNCATED")
+                raise truncation_error()
             raise ApolloError(502, f"Planner produced no text ({empty_reason})", type="EMPTY_OUTPUT")
 
         agents_used = ["router", "planner"]
@@ -571,9 +567,20 @@ class PlannerAgent:
         if skills_used:
             meta["skills"] = list(dict.fromkeys(skills_used))
 
-        if response.stop_reason == "pause_turn":
+        if response.stop_reason in ("pause_turn", "max_tokens"):
             meta["truncated"] = True
-            meta["stop_reason"] = "pause_turn"
+            meta["stop_reason"] = response.stop_reason
+
+        # Returned rather than raised, so this turn's workflow edits survive;
+        # reported so the cut-off answer still shows up in Sentry.
+        if response.stop_reason == "max_tokens":
+            sentry_sdk.set_tag("stop_reason", "max_tokens")
+            sentry_sdk.set_context("truncated_response", {
+                "service": "global_chat.planner",
+                "tool_call_count": tool_call_count,
+                "usage": total_usage,
+            })
+            sentry_sdk.capture_message("Planner response truncated", level="warning")
 
         if self.web_search_enabled:
             meta.update(web_usage)
@@ -660,7 +667,7 @@ class PlannerAgent:
                 system=system_prompt,
                 messages=messages,
                 tools=self.tools,
-                thinking=_THINKING,
+                thinking=THINKING_UPDATES,
                 output_config={"effort": "medium"},
                 betas=_BETAS,
                 **choice,
@@ -669,10 +676,9 @@ class PlannerAgent:
             ) as stream_obj:
                 for event in stream_obj:
                     if event.type == "content_block_delta":
-                        if event.delta.type == "text_delta":
-                            stream_manager.send_text(event.delta.text)
-                        elif event.delta.type == "thinking_delta" and event.delta.thinking:
-                            stream_manager.send_text(event.delta.thinking)
+                        chunk = visible_delta(event.delta)
+                        if chunk:
+                            stream_manager.send_text(chunk)
                     elif event.type == "content_block_start":
                         if event.content_block.type == "server_tool_use":
                             self._send_spinner(stream_manager, STATUS_SEARCHING_WEB)
@@ -691,7 +697,7 @@ class PlannerAgent:
                 system=system_prompt,
                 messages=messages,
                 tools=self.tools,
-                thinking=_THINKING,
+                thinking=THINKING_UPDATES,
                 output_config={"effort": "medium"},
                 betas=_BETAS,
                 **choice,
@@ -1114,11 +1120,7 @@ class PlannerAgent:
 
     def _extract_text(self, response):
         """Extract text and progress notes, concatenated as they were streamed."""
-        return "".join(
-            block.text if block.type == "text" else block.thinking
-            for block in response.content
-            if block.type == "text" or (block.type == "thinking" and block.thinking)
-        )
+        return "".join(visible_text(block) for block in response.content)
 
     @staticmethod
     def _count_server_tool_uses(response) -> dict:

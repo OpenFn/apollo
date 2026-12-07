@@ -19,6 +19,11 @@ CLAUDE_HAIKU:  str = CLAUDE_MODELS["claude-haiku"]
 NO_THINKING_HAIKU:  dict = {"type": "disabled"}
 NO_THINKING_SONNET: dict = {"type": "between_tools"}
 
+# The model writes its notes between tool calls into thinking blocks, which
+# come back empty unless display is "updates". Those notes are the narration.
+THINKING_UPDATES: dict = {"type": "adaptive", "display": "updates"}
+THINKING_UPDATES_BETA: str = "thinking-display-updates-2026-08-18"
+
 
 def resolve_model(alias: str) -> str:
     """Resolve a model alias to its full ID. Passes through unknown strings unchanged."""

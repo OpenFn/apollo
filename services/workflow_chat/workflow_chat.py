@@ -71,7 +71,7 @@ from name_rules import (
     truncate_graphemes,
     unicode_names_enabled,
 )
-from util import ApolloError, create_logger, add_page_prefix, refusal_error, APOLLO_VERSION
+from util import ApolloError, create_logger, add_page_prefix, refusal_error, truncation_error, APOLLO_VERSION
 from yaml_utils import _remove_ids
 from .prompt import build_prompt
 from workflow_chat.available_adaptors import get_available_adaptors
@@ -363,7 +363,7 @@ class AnthropicClient:
                         })
                         stream_manager.end_stream()
                         if stop_reason == "max_tokens":
-                            raise ApolloError(502, "Response truncated", type="OUTPUT_TRUNCATED")
+                            raise truncation_error()
                         raise ApolloError(502, "Model returned no usable text", type="EMPTY_OUTPUT")
 
                     # Add prefix to content when building history. History is

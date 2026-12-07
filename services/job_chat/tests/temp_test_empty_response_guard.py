@@ -71,7 +71,7 @@ def test_max_tokens_raises_output_truncated():
          patch("job_chat.job_chat.build_prompt", side_effect=_stub_prompt):
         mock_client = MagicMock()
         mock_anth.return_value = mock_client
-        mock_client.messages.create.return_value = make_empty_message("max_tokens")
+        mock_client.beta.messages.create.return_value = make_empty_message("max_tokens")
 
         with pytest.raises(ApolloError) as exc_info:
             job_main(_payload())
@@ -87,7 +87,7 @@ def test_end_turn_empty_raises_empty_output():
          patch("job_chat.job_chat.build_prompt", side_effect=_stub_prompt):
         mock_client = MagicMock()
         mock_anth.return_value = mock_client
-        mock_client.messages.create.return_value = make_empty_message("end_turn")
+        mock_client.beta.messages.create.return_value = make_empty_message("end_turn")
 
         with pytest.raises(ApolloError) as exc_info:
             job_main(_payload())

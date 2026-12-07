@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from job_chat.job_chat import AnthropicClient, ChatConfig
+from models import THINKING_UPDATES, THINKING_UPDATES_BETA
 
 SKILLS = [{"name": "qa-code", "description": "Review one step", "body": "Check the loops."}]
 
@@ -19,6 +20,10 @@ def tool_use(name: str, tool_input: dict) -> SimpleNamespace:
 
 def text(value: str) -> SimpleNamespace:
     return SimpleNamespace(type="text", text=value)
+
+
+def thinking(value: str) -> SimpleNamespace:
+    return SimpleNamespace(type="thinking", thinking=value, signature="sig")
 
 
 def message(*blocks: SimpleNamespace) -> SimpleNamespace:
@@ -32,10 +37,10 @@ def message(*blocks: SimpleNamespace) -> SimpleNamespace:
 def run(responses: list, skills: list | None) -> MagicMock:
     with patch("job_chat.job_chat.Anthropic"):
         client = AnthropicClient(ChatConfig(api_key="test"))
-    client.client.messages.create.side_effect = responses
+    client.client.beta.messages.create.side_effect = responses
     with patch("job_chat.job_chat.build_prompt", return_value=("system", [{"role": "user", "content": "hi"}], {})):
         client.generate(content="is this ready?", suggest_code=True, subagent=True, skills=skills)
-    return client.client.messages.create
+    return client.client.beta.messages.create
 
 
 def test_given_skills_are_offered_as_a_load_skill_tool() -> None:
@@ -65,10 +70,26 @@ def test_loading_a_skill_returns_its_instructions_and_continues() -> None:
 def test_a_loaded_skill_is_reported() -> None:
     with patch("job_chat.job_chat.Anthropic"):
         client = AnthropicClient(ChatConfig(api_key="test"))
-    client.client.messages.create.side_effect = [
+    client.client.beta.messages.create.side_effect = [
         message(tool_use("load_skill", {"name": "qa-code"})), message(text("Reviewed.")),
     ]
     with patch("job_chat.job_chat.build_prompt", return_value=("system", [{"role": "user", "content": "hi"}], {})):
         result = client.generate(content="is this ready?", suggest_code=True, subagent=True, skills=SKILLS)
 
     assert result.skills_loaded == ["qa-code"]
+
+
+def test_progress_notes_count_as_the_reply_and_hidden_reasoning_does_not() -> None:
+    """Reasoning comes back as empty thinking blocks, progress notes as non-empty ones."""
+    with patch("job_chat.job_chat.Anthropic"):
+        client = AnthropicClient(ChatConfig(api_key="test"))
+    first = message(thinking(""), thinking("Loading the review skill first."), tool_use("load_skill", {"name": "qa-code"}))
+    client.client.beta.messages.create.side_effect = [first, message(thinking(""), text("Reviewed."))]
+    with patch("job_chat.job_chat.build_prompt", return_value=("system", [{"role": "user", "content": "hi"}], {})):
+        result = client.generate(content="is this ready?", suggest_code=True, subagent=True, skills=SKILLS)
+
+    assert result.response == "Loading the review skill first.\n\nReviewed."
+    calls = client.client.beta.messages.create.call_args_list
+    assert all(c.kwargs["thinking"] == THINKING_UPDATES for c in calls)
+    assert all(THINKING_UPDATES_BETA in c.kwargs["betas"] for c in calls)
+    assert calls[1].kwargs["messages"][-2] == {"role": "assistant", "content": first.content}
