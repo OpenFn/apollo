@@ -375,6 +375,19 @@ def test_pauses_do_not_spend_the_subagent_budget() -> None:
     assert "truncated" not in result.meta
 
 
+def test_a_cut_off_answer_is_returned_and_reported_as_truncated() -> None:
+    planner = make_run_planner()
+    responses = [FakeResponse("max_tokens", [FakeTextBlock("Half an answer")])]
+
+    with patch("global_chat.planner.sentry_sdk.capture_message") as capture:
+        result = run_with(planner, responses)
+
+    assert result.response == "Half an answer"
+    assert result.meta["truncated"] is True
+    assert result.meta["stop_reason"] == "max_tokens"
+    capture.assert_called_once_with("Planner response truncated", level="warning")
+
+
 def test_a_completed_turn_is_not_flagged_as_truncated() -> None:
     planner = make_run_planner()
     responses = [FakeResponse("end_turn", [FakeTextBlock("Plain answer.")])]
@@ -614,6 +627,67 @@ def test_model_api_error_is_not_reported_as_a_tool_failure() -> None:
     assert raised.value.details["upstream_message"] == (
         "prompt is too long: 250000 tokens > 200000 maximum"
     )
+
+
+class FakeThinking:
+    type = "thinking"
+    signature = "sig"
+
+    def __init__(self, thinking: str) -> None:
+        self.thinking = thinking
+
+
+def test_a_refusal_is_reported_as_one_not_as_an_empty_answer() -> None:
+    """A decline is a 200 with no text, which otherwise surfaces as our own
+    EMPTY_OUTPUT failure."""
+    planner = make_planner()
+    planner.model = "test-model"
+    planner.max_tool_calls = 5
+    refused = FakeResponse("refusal", [])
+    refused.stop_details = type("StopDetails", (), {"category": "cyber"})()
+
+    with (
+        patch.object(planner, "_call_api", return_value=refused),
+        patch.object(planner, "_build_system_prompt", return_value="sys"),
+        pytest.raises(ApolloError) as raised,
+    ):
+        planner.run(content="x", workflow_yaml=None, page=None, history=[], stream=False)
+
+    assert raised.value.code == 422
+    assert raised.value.type == "MODEL_REFUSAL"
+    assert raised.value.details == {"category": "cyber"}
+
+
+def test_progress_notes_count_as_narration_and_hidden_reasoning_does_not() -> None:
+    """Notes written before a tool call arrive as thinking blocks; reasoning
+    arrives as thinking blocks too, but empty."""
+    response = FakeResponse("tool_use", [
+        FakeThinking(""),
+        FakeThinking("Checking the fetch step first."),
+        FakeText(" Then the mapping."),
+        FakeToolUse("inspect_job_code", {"job_keys": ["a"]}, "tu_1"),
+    ])
+
+    assert make_planner()._extract_text(response) == "Checking the fetch step first. Then the mapping."
+
+
+def test_the_interrupted_note_is_reported_as_truncation_not_as_the_answer() -> None:
+    planner = make_planner()
+    planner.model = "test-model"
+    planner.max_tool_calls = 5
+    interrupted = FakeResponse("max_tokens", [
+        FakeThinking(""),
+        FakeThinking("This part of the response was interrupted before it finished.\n\n"),
+    ])
+
+    with (
+        patch.object(planner, "_call_api", return_value=interrupted),
+        patch.object(planner, "_build_system_prompt", return_value="sys"),
+        pytest.raises(ApolloError) as raised,
+    ):
+        planner.run(content="x", workflow_yaml=None, page=None, history=[], stream=False)
+
+    assert raised.value.type == "OUTPUT_TRUNCATED"
 
 
 def _raise_from_planner(error: Exception) -> ApolloError:

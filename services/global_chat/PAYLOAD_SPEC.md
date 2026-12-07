@@ -193,7 +193,7 @@ Each tool beat streams as: `thinking` spinner → `changes` (if the workflow was
   - **`subagent_calls`** (array): Raw sub-agent result dicts including `_call_metadata`. On the planner path these are the full results, useful for debugging. On the router's direct job-code path it carries a single entry with just `_call_metadata` and `diff`, so a client can tell on either route whether a code edit actually landed (`diff.patches_applied`).
   - **`total_tool_calls`** (number): Total number of tool calls made by the planner (planner path only).
   - **`skill`** (string): The skill invoked this turn (skill path only). `router_confidence` is absent on this path, and on follow-ups to a skill, because the router did not run.
-  - **`truncated`** (boolean): `true` when the planner spent its `max_pause_continuations` budget while the API still had more of the turn to send `response` is the head of a reply the server split and not a finished answer. Accompanied by **`stop_reason`** (`"pause_turn"`).
+  - **`truncated`** (boolean): `true` when `response` is not a finished answer. Accompanied by **`stop_reason`**: `"pause_turn"` when the planner spent its `max_pause_continuations` budget while the API still had more of the turn to send (`response` is the head of a reply the server split), or `"max_tokens"` when the final round ran out of output tokens (`response` is cut off).
   - **`web_search_requested`** (boolean): Present and `true` only when the request set `options.web_search`.
   - **`web_searches`** / **`web_fetches`** (number): Server-side web search and web fetch calls the planner made this turn.
   - **`web_domains`** (array): Hostnames the planner fetched from this turn, deduplicated.

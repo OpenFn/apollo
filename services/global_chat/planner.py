@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 from langfuse import observe
-from util import create_logger, ApolloError, sum_usage, mask_secrets, format_attachments, add_page_prefix, job_code_page
+from util import create_logger, ApolloError, sum_usage, mask_secrets, format_attachments, add_page_prefix, job_code_page, refusal_error, truncation_error, visible_text, visible_delta
 from streaming_util import (
     StreamManager,
     STATUS_REVIEWING_WORKFLOW,
@@ -28,7 +28,7 @@ from streaming_util import (
 )
 from global_chat.config_loader import ConfigLoader
 from global_chat.skill_registry import SKILLS, Skill
-from models import resolve_model
+from models import resolve_model, THINKING_UPDATES, THINKING_UPDATES_BETA
 from global_chat.tools.tool_definitions import TOOL_DEFINITIONS, build_web_tools
 from yaml_utils import stitch_job_code, redact_job_bodies, find_job_in_yaml, get_step_name_from_page, inspect_job_code, job_keys_in_yaml
 from tools.search_documentation.search_documentation import search_documentation_tool
@@ -40,7 +40,6 @@ logger = create_logger(__name__)
 # max_tool_calls, so this is a backstop against a raised budget: at the budget
 # it could only fire on the wrap-up round, clearing what that round summarises.
 _CONTEXT_MANAGEMENT = {
-    "betas": ["context-management-2025-06-27"],
     "context_management": {
         "edits": [
             {
@@ -54,7 +53,9 @@ _CONTEXT_MANAGEMENT = {
     },
 }
 
-# API puts a breakpoint on the last block of each request, 
+_BETAS = ["context-management-2025-06-27", THINKING_UPDATES_BETA]
+
+# API puts a breakpoint on the last block of each request,
 # so each tool-loop round reads the rounds before it from cache.
 _HISTORY_CACHE = {"cache_control": {"type": "ephemeral"}}
 
@@ -252,7 +253,7 @@ class PlannerAgent:
 
         planner_config = config_loader.config.get("planner", {})
         self.model = resolve_model(planner_config.get("model", "claude-opus"))
-        self.max_tokens = planner_config.get("max_tokens", 24576)
+        self.max_tokens = planner_config.get("max_tokens", 32768)
         self.max_tool_calls = planner_config.get("max_tool_calls", 20)
         self.max_pause_continuations = planner_config.get("max_pause_continuations", 5)
 
@@ -397,6 +398,10 @@ class PlannerAgent:
 
                     logger.info(f"Claude API call {tool_call_count + 1}: stop_reason={response.stop_reason}")
 
+                    refusal = refusal_error(response)
+                    if refusal:
+                        raise refusal
+
                     # Text from every round is part of the answer the user saw
                     # (tool rounds may narrate before calling tools).
                     round_text = self._extract_text(response)
@@ -520,7 +525,7 @@ class PlannerAgent:
                 "usage": total_usage,
             })
             if stop_reason == "max_tokens":
-                raise ApolloError(502, f"Planner response truncated ({empty_reason})", type="OUTPUT_TRUNCATED")
+                raise truncation_error()
             raise ApolloError(502, f"Planner produced no text ({empty_reason})", type="EMPTY_OUTPUT")
 
         agents_used = ["router", "planner"]
@@ -562,9 +567,20 @@ class PlannerAgent:
         if skills_used:
             meta["skills"] = list(dict.fromkeys(skills_used))
 
-        if response.stop_reason == "pause_turn":
+        if response.stop_reason in ("pause_turn", "max_tokens"):
             meta["truncated"] = True
-            meta["stop_reason"] = "pause_turn"
+            meta["stop_reason"] = response.stop_reason
+
+        # Returned rather than raised, so this turn's workflow edits survive;
+        # reported so the cut-off answer still shows up in Sentry.
+        if response.stop_reason == "max_tokens":
+            sentry_sdk.set_tag("stop_reason", "max_tokens")
+            sentry_sdk.set_context("truncated_response", {
+                "service": "global_chat.planner",
+                "tool_call_count": tool_call_count,
+                "usage": total_usage,
+            })
+            sentry_sdk.capture_message("Planner response truncated", level="warning")
 
         if self.web_search_enabled:
             meta.update(web_usage)
@@ -636,10 +652,10 @@ class PlannerAgent:
         rounds close the open text block), so the client can weave text and
         status events with its own formatting.
 
-        Adaptive thinking is enabled for better reasoning but thinking content
-        is not streamed to the client — it exposes internal details like tool
-        names and agent architecture. User-facing progress comes from the
-        task-specific status messages sent before each tool execution.
+        Reasoning is never streamed — it exposes internal details like tool
+        names and agent architecture — and under display "updates" it comes
+        back empty. The only thinking text is the model's progress notes
+        between tool calls, which stream as narration.
         """
         choice = {"tool_choice": tool_choice} if tool_choice else {}
 
@@ -651,15 +667,18 @@ class PlannerAgent:
                 system=system_prompt,
                 messages=messages,
                 tools=self.tools,
-                thinking={"type": "adaptive"},
+                thinking=THINKING_UPDATES,
                 output_config={"effort": "medium"},
+                betas=_BETAS,
                 **choice,
                 **_CONTEXT_MANAGEMENT,
                 **_HISTORY_CACHE,
             ) as stream_obj:
                 for event in stream_obj:
-                    if event.type == "content_block_delta" and event.delta.type == "text_delta":
-                        stream_manager.send_text(event.delta.text)
+                    if event.type == "content_block_delta":
+                        chunk = visible_delta(event.delta)
+                        if chunk:
+                            stream_manager.send_text(chunk)
                     elif event.type == "content_block_start":
                         if event.content_block.type == "server_tool_use":
                             self._send_spinner(stream_manager, STATUS_SEARCHING_WEB)
@@ -678,8 +697,9 @@ class PlannerAgent:
                 system=system_prompt,
                 messages=messages,
                 tools=self.tools,
-                thinking={"type": "adaptive"},
+                thinking=THINKING_UPDATES,
                 output_config={"effort": "medium"},
+                betas=_BETAS,
                 **choice,
                 # Per-request timeout (same values as the SDK default):
                 # required for non-streaming calls with max_tokens > ~21k,
@@ -1099,8 +1119,8 @@ class PlannerAgent:
         return name.replace("-", " ").replace("_", " ").title()
 
     def _extract_text(self, response):
-        """Extract text from response content, concatenated as it was streamed."""
-        return "".join(block.text for block in response.content if block.type == "text")
+        """Extract text and progress notes, concatenated as they were streamed."""
+        return "".join(visible_text(block) for block in response.content)
 
     @staticmethod
     def _count_server_tool_uses(response) -> dict:

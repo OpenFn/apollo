@@ -19,7 +19,7 @@ from anthropic import (
 import sentry_sdk
 from langfuse import observe, propagate_attributes, get_client as get_langfuse_client
 from langfuse_util import should_track, build_tags, build_generation_diff, mask_secrets
-from util import ApolloError, create_logger, add_page_prefix, job_code_page, APOLLO_VERSION
+from util import ApolloError, create_logger, add_page_prefix, job_code_page, refusal_error, truncation_error, visible_text, visible_delta, APOLLO_VERSION
 from yaml_utils import INSPECT_JOB_CODE_TOOL, inspect_job_code
 from .prompt import build_prompt, build_error_correction_prompt
 from .old_prompt import build_old_prompt
@@ -30,7 +30,7 @@ from streaming_util import (
     STATUS_WORKING,
     STATUS_WRITING_CODE,
 )
-from models import resolve_model
+from models import resolve_model, THINKING_UPDATES, THINKING_UPDATES_BETA
 
 _dir = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(_dir, "rag.yaml")) as _f:
@@ -219,7 +219,7 @@ class Payload:
 @dataclass
 class ChatConfig:
     model: str = _MODEL
-    max_tokens: int = 24576
+    max_tokens: int = 32768
     api_key: Optional[str] = None
 
 
@@ -363,12 +363,13 @@ class AnthropicClient:
                             messages=messages,
                             model=self.config.model,
                             system=system_message,
-                            thinking={"type": "adaptive"},
+                            thinking=THINKING_UPDATES,
+                            betas=[THINKING_UPDATES_BETA],
                             output_config=output_config,
                             **tool_kwargs
                         )
 
-                        with self.client.messages.stream(**stream_kwargs) as stream_obj:
+                        with self.client.beta.messages.stream(**stream_kwargs) as stream_obj:
                             for event in stream_obj:
                                 if event.type == "message_start" and round_index == 0:
                                     stream_manager.send_thinking(STATUS_WORKING)
@@ -400,7 +401,8 @@ class AnthropicClient:
                         logger.info("Making non-streaming API call")
                         create_kwargs = dict(
                             max_tokens=self.config.max_tokens, messages=messages, model=self.config.model, system=system_message,
-                            thinking={"type": "adaptive"},
+                            thinking=THINKING_UPDATES,
+                            betas=[THINKING_UPDATES_BETA],
                             output_config=output_config,
                             # Per-request timeout (same values as the SDK default):
                             # required for non-streaming calls with max_tokens > ~21k,
@@ -408,14 +410,20 @@ class AnthropicClient:
                             timeout=httpx2.Timeout(600.0, connect=5.0),
                             **tool_kwargs
                         )
-                        message = self.client.messages.create(**create_kwargs)
+                        message = self.client.beta.messages.create(**create_kwargs)
 
                     if hasattr(message, "usage"):
                         usage_events.append(message.usage.model_dump())
 
+                    refusal = refusal_error(message)
+                    if refusal:
+                        stream_manager.end_stream()
+                        raise refusal
+
                     for content_block in message.content:
-                        if getattr(content_block, "type", None) == "text" and content_block.text:
-                            text_parts.append(content_block.text)
+                        block_text = visible_text(content_block)
+                        if block_text:
+                            text_parts.append(block_text)
 
                     tool_uses = [b for b in message.content if getattr(b, "type", None) == "tool_use"]
                     if tool_uses:
@@ -552,7 +560,7 @@ class AnthropicClient:
                     "suggest_code": bool(suggest_code),
                 })
                 stream_manager.end_stream()
-                raise ApolloError(502, "Response truncated", type="OUTPUT_TRUNCATED")
+                raise truncation_error()
 
             if not text_response:
                 sentry_sdk.set_tag("stop_reason", stop_reason)
@@ -590,14 +598,16 @@ class AnthropicClient:
         """
         Process a single stream event from the Anthropic API.
 
-        The conversational reply is plain text now. Code edits arrive via the
-        `edit_job` tool call (as input_json_delta) and are applied from the final
-        message — not streamed here — so we simply forward text deltas live.
+        The conversational reply is plain text, and the progress notes written
+        between tool calls arrive as thinking deltas; both are forwarded live.
+        Code edits arrive via the `edit_job` tool call (as input_json_delta) and
+        are applied from the final message, not streamed here.
         """
-        if event.type == "content_block_delta" and event.delta.type == "text_delta":
-            text_chunk = event.delta.text
-            accumulated_response += text_chunk
-            stream_manager.send_text(text_chunk)
+        if event.type == "content_block_delta":
+            text_chunk = visible_delta(event.delta)
+            if text_chunk:
+                accumulated_response += text_chunk
+                stream_manager.send_text(text_chunk)
 
         return accumulated_response, text_started, sent_length
 
